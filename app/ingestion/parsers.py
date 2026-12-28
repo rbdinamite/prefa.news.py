@@ -124,10 +124,17 @@ def parse_wordpress_api(url: str, limit: int = 5, timeout: int = 15) -> list[Raw
                 timeout=(_WORDPRESS_CONNECT_TIMEOUT, timeout),
             )
             break
-        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+            logger.warning(
+                "WordPress API attempt %s/%s failed (%s): %s",
+                attempt + 1,
+                _WORDPRESS_MAX_ATTEMPTS,
+                type(exc).__name__,
+                exc,
+            )
             if attempt == _WORDPRESS_MAX_ATTEMPTS - 1:
                 raise
-            logger.info("Attempt %s/%s failed. Retrying...", attempt + 1, _WORDPRESS_MAX_ATTEMPTS)
+            logger.info("Retrying WordPress API request.")
             sleep(0.5 * (2**attempt))
 
     response.raise_for_status()
