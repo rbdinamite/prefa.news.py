@@ -108,7 +108,8 @@ def fetch_new_news(db) -> int:
                 continue
             try:
                 # Executing translate function. Using time.sleep to avoid hitting the translation API too quickly
-                time.sleep(1)
+                logger.info("Waiting 7 seconds before translating title for [%s] [%s]", city.name, item.title)
+                time.sleep(7)                
                 title_en = translate_title_to_english(item.title)
 
                 if title_en is False:
