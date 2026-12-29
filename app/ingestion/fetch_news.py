@@ -31,6 +31,7 @@ from app.insights import generate_insights
 from app.models import Access, City, FeedType, HighlightNews, News
 from app.scoring import compute_news_value
 
+# Starting logging configuration
 logging.basicConfig(
     level=logging.INFO,
     format="[%(asctime)s] %(levelname)s %(message)s",
@@ -38,23 +39,30 @@ logging.basicConfig(
 )
 logger = logging.getLogger("prefa_news.ingestion")
 
+# Getting settings from config.py
 settings = get_settings()
 
 
+"""
+STEP 1: Fetch new news items from active city feeds.
+"""
 def fetch_new_news(db) -> int:
     logger.info("## CHECKING NEWS ##")
+    # Fetching active cities from the database
     cities = db.execute(
         select(City).where(City.active.is_(True)).order_by(City.name)
     ).scalars().all()
 
     inserted_count = 0
     for city in cities:
+        # Skip cities that use a specific layout (without feed) or have no feed URL
         if city.url_type == FeedType.PROPRIO or not city.url_path:
             logger.info("City [%s] use specific layout (without feed). Ignoring.", city.name)
             continue
 
         logger.info("Checking news from [%s] - layout [%s] - [%s]", city.name, city.url_type, city.url_path)
         try:
+            # Fetching news items from the feed using the parse_feed function
             items = parse_feed(
                 city.url_path,
                 city.url_type,
@@ -65,19 +73,26 @@ def fetch_new_news(db) -> int:
             logger.warning("Failed to check feed from [%s]: %s", city.name, exc)
             continue
 
+        # If no items were fetched, log a warning and continue to the next city
         if not items:
             logger.warning("Empty answer from [%s] [%s]", city.name, city.url_path)
             continue
-        
+
+        # Getting the newest news item from the fetched items
         newest = items[0]
+
+        # Updating the last check date for the city
         city.lastcheck_date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        # Checking the age of the newest news item and ignoring the city if it's too old
         age_days = (datetime.now() - newest.published_at).days
         logger.info("Last news from [%s]: %s (%s days ago)", city.name, newest.published_at.date(), age_days)
         if age_days > settings.NEWS_MAX_AGE_DAYS_TO_IGNORE_CITY:
             logger.info("Feed from [%s] is old (>%s days). Ignoring city.",
                         city.name, settings.NEWS_MAX_AGE_DAYS_TO_IGNORE_CITY)
             continue
-        
+
+        # Updating the last news date for the city
         city.lastnews_date = newest.published_at.strftime("%Y-%m-%d")
         
         for item in items: 
@@ -92,15 +107,14 @@ def fetch_new_news(db) -> int:
             if exists:
                 continue
             try:
-                # Executing translate function
-                # Using time.sleep to avoid hitting the translation API too quickly
+                # Executing translate function. Using time.sleep to avoid hitting the translation API too quickly
                 time.sleep(1)
                 title_en = translate_title_to_english(item.title)
 
                 if title_en is False:
                     logger.warning("Translation failed for [%s] [%s]. Skipping.", city.name, item.title)
                     continue
-                
+
                 news = News(
                     city_id=city.id,
                     title=title_en,
@@ -108,8 +122,8 @@ def fetch_new_news(db) -> int:
                     date=item.published_at,
                     news_url=item.link,
                     description=item.description,
-                    active=False,
-                    value=0.0,
+                    active=False, # Initially inactive; will be activated in the next step
+                    value=0.0, # Initial value will be recalculated in the next step
                     pub_instagram=False,
                 )
                 db.add(news)
@@ -129,9 +143,12 @@ def fetch_new_news(db) -> int:
 
     db.commit()
     logger.info("Check completed. %s new news items inserted.", inserted_count)
-    return inserted_count
+    return True
 
 
+"""
+STEP 2: Recalculate the "weight" (relevance) of all recent news items.
+"""
 def rescore_news(db) -> None:
     logger.info("## SCORING NEWS ##")
     now = datetime.now()
@@ -160,7 +177,12 @@ def rescore_news(db) -> None:
 
     db.commit()
 
-    # Remove notícias com peso muito baixo, exceto as que já foram destaque
+
+"""
+STEP 3: Remove news items with very low weight (spam, official notices, etc.).
+"""
+def remove_low_score_news(db) -> None:
+    
     to_remove = db.execute(
         select(News.id)
         .outerjoin(HighlightNews, HighlightNews.news_id == News.id)
@@ -171,28 +193,34 @@ def rescore_news(db) -> None:
         db.commit()
         logger.info("Removed %s news items with low scores", len(to_remove))
 
-    # Ativa notícias novas
+
+"""
+STEP 4: Activate new news items.
+"""
+def activate_news(db) -> None:    
     activated = db.execute(
         News.__table__.update().where(News.active.is_(False)).values(active=True)
     )
     db.commit()
     logger.info("Activated %s new news items", activated.rowcount)
 
-    # Remove duplicidades (mesmo título + descrição + cidade), mantendo o
-    # registro de menor id em cada grupo (o mais antigo/original)
+
+"""
+STEP 5: Remove duplicates (same title + city).
+"""
+def remove_duplicates(db) -> None:        
     groups = db.execute(
-        select(News.city_id, News.title_pt, News.description, func.min(News.id).label("keep_id"))
-        .group_by(News.city_id, News.title_pt, News.description)
+        select(News.city_id, News.title_pt, func.min(News.id).label("keep_id"))
+        .group_by(News.city_id, News.title_pt)
         .having(func.count(News.id) > 1)
     ).all()
 
     removed_dupes = 0
-    for city_id, title_pt, description, keep_id in groups:
+    for city_id, title_pt, keep_id in groups:
         result = db.execute(
             News.__table__.delete().where(
                 News.city_id == city_id,
                 News.title_pt == title_pt,
-                #News.description == description,
                 News.id != keep_id,
             )
         )
@@ -247,9 +275,12 @@ def run() -> None:
 
     db = SessionLocal()
     try:
-        fetch_new_news(db)
-        rescore_news(db)
-        generated = generate_insights(db)
+        fetch_new_news(db) # STEP 1
+        rescore_news(db) # STEP 2
+        remove_low_score_news(db) # STEP 3
+        activate_news(db) # STEP 4
+        remove_duplicates(db) # STEP 5
+        generated = generate_insights(db) # STEP 6
         if generated:
             logger.info("Generated %s cross-city insights", generated)
         #register_daily_highlight(db)
